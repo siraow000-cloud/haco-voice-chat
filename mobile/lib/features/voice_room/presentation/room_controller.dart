@@ -10,76 +10,105 @@ final roomControllerProvider =
 );
 
 class RoomController extends StateNotifier<RoomState> {
-  final AgoraVoiceService _voiceService = AgoraVoiceService();
-  final SocketService _socketService = SocketService();
-  Timer? _freezeCountdownTimer;
+  final AgoraVoiceService _voiceService;
+  final SocketService _socketService;
+  Timer? _freezeExpirationTimer;
+  bool _isJoining = false;
 
-  RoomController({required String roomId}) : super(RoomState(roomId: roomId));
+  RoomController({
+    required String roomId,
+    AgoraVoiceService? voiceService,
+    SocketService? socketService,
+  })  : _voiceService = voiceService ?? AgoraVoiceService(),
+        _socketService = socketService ?? SocketService(),
+        super(RoomState(roomId: roomId));
 
   Future<void> joinRoom({
     required String userId,
     required int agoraUid,
   }) async {
+    if (_isJoining || state.status == RoomStatus.active) return;
+    _isJoining = true;
+
     state = state.copyWith(status: RoomStatus.connecting);
 
-    final hasMic = await _voiceService.ensureMicrophonePermission();
-    if (!hasMic) {
-      state = state.copyWith(status: RoomStatus.disconnected);
-      return;
+    try {
+      final hasMic = await _voiceService.ensureMicrophonePermission();
+      if (!mounted) return;
+      if (!hasMic) {
+        state = state.copyWith(status: RoomStatus.disconnected);
+        return;
+      }
+
+      _socketService.connect(
+        roomId: state.roomId,
+        userId: userId,
+        onConnected: () {
+          if (!mounted) return;
+          if (!state.isFrozen) {
+            state = state.copyWith(status: RoomStatus.active);
+          }
+        },
+        onReconnecting: () {
+          if (!mounted) return;
+          if (!state.isFrozen) {
+            state = state.copyWith(status: RoomStatus.reconnecting);
+          }
+        },
+        onRoomFrozen: (frozenUntil, reason, offendingUserId) async {
+          await _voiceService.enforceFreezeMute();
+          if (!mounted) return;
+          state = state.copyWith(
+            status: RoomStatus.frozen,
+            isMuted: true,
+            frozenUntil: frozenUntil,
+            freezeReason: reason,
+            offendingUserId: offendingUserId,
+          );
+          _scheduleFreezeExpiration(frozenUntil);
+        },
+      );
+
+      await _voiceService.initialize(
+        onUserJoined: (uid) {
+          if (!mounted) return;
+          final uidStr = uid.toString();
+          if (state.participants.contains(uidStr)) return;
+          state = state.copyWith(
+            participants: [...state.participants, uidStr],
+          );
+        },
+        onUserOffline: (uid) {
+          if (!mounted) return;
+          final uidStr = uid.toString();
+          if (!state.participants.contains(uidStr)) return;
+          state = state.copyWith(
+            participants: state.participants
+                .where((id) => id != uidStr)
+                .toList(),
+          );
+        },
+        onNetworkQuality: (txQuality, rxQuality) {
+          if (!mounted || rxQuality == state.networkQuality) return;
+          state = state.copyWith(networkQuality: rxQuality);
+        },
+      );
+
+      if (!mounted) return;
+      await _voiceService.joinChannel(
+        channelId: state.roomId,
+        uid: agoraUid,
+      );
+    } finally {
+      _isJoining = false;
     }
-
-    _socketService.connect(
-      roomId: state.roomId,
-      userId: userId,
-      onConnected: () {
-        if (!state.isFrozen) {
-          state = state.copyWith(status: RoomStatus.active);
-        }
-      },
-      onReconnecting: () {
-        if (!state.isFrozen) {
-          state = state.copyWith(status: RoomStatus.reconnecting);
-        }
-      },
-      onRoomFrozen: (frozenUntil, reason, offendingUserId) async {
-        await _voiceService.enforceFreezeMute();
-        state = state.copyWith(
-          status: RoomStatus.frozen,
-          isMuted: true,
-          frozenUntil: frozenUntil,
-          freezeReason: reason,
-          offendingUserId: offendingUserId,
-        );
-        _startFreezeCountdown();
-      },
-    );
-
-    await _voiceService.initialize(
-      onUserJoined: (uid) {
-        final updated = {...state.participants, uid.toString()}.toList();
-        state = state.copyWith(participants: updated);
-      },
-      onUserOffline: (uid) {
-        final updated = state.participants
-            .where((id) => id != uid.toString())
-            .toList();
-        state = state.copyWith(participants: updated);
-      },
-      onNetworkQuality: (txQuality, rxQuality) {
-        state = state.copyWith(networkQuality: rxQuality);
-      },
-    );
-
-    await _voiceService.joinChannel(
-      channelId: state.roomId,
-      uid: agoraUid,
-    );
   }
 
   Future<void> toggleMute() async {
     if (state.isFrozen) return;
     final nextMuted = !state.isMuted;
     await _voiceService.setMuted(nextMuted);
+    if (!mounted) return;
     state = state.copyWith(isMuted: nextMuted);
   }
 
@@ -92,27 +121,40 @@ class RoomController extends StateNotifier<RoomState> {
     );
   }
 
-  void _startFreezeCountdown() {
-    _freezeCountdownTimer?.cancel();
-    _freezeCountdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!state.isFrozen) {
-        _freezeCountdownTimer?.cancel();
-        state = state.copyWith(
-          status: RoomStatus.active,
-          clearFreeze: true,
-        );
-      } else {
-        // Trigger UI rebuild for countdown display
-        state = state.copyWith();
-      }
+  /// Re-evaluates freeze expiration (e.g. when returning from background).
+  Future<void> syncFreezeState() async {
+    if (state.status == RoomStatus.frozen && !state.isFrozen) {
+      await _unfreezeRoom();
+    }
+  }
+
+  void _scheduleFreezeExpiration(DateTime frozenUntil) {
+    _freezeExpirationTimer?.cancel();
+    final remaining = frozenUntil.difference(DateTime.now());
+    if (remaining <= Duration.zero) {
+      unawaited(_unfreezeRoom());
+      return;
+    }
+    _freezeExpirationTimer = Timer(remaining, () {
+      unawaited(_unfreezeRoom());
     });
+  }
+
+  Future<void> _unfreezeRoom() async {
+    _freezeExpirationTimer?.cancel();
+    await _voiceService.resumeAfterFreeze();
+    if (!mounted) return;
+    state = state.copyWith(
+      status: RoomStatus.active,
+      clearFreeze: true,
+    );
   }
 
   @override
   void dispose() {
-    _freezeCountdownTimer?.cancel();
+    _freezeExpirationTimer?.cancel();
     _socketService.disconnect();
-    _voiceService.leaveAndDispose();
+    unawaited(_voiceService.leaveAndDispose());
     super.dispose();
   }
 }

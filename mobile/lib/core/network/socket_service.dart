@@ -27,8 +27,12 @@ class SocketService {
       io.OptionBuilder()
           .setTransports(['websocket'])
           .enableReconnection()
-          .setReconnectionAttempts(999)
+          .setReconnectionAttempts(AppConfig.socketReconnectAttempts)
           .setReconnectionDelay(AppConfig.socketReconnectDelay.inMilliseconds)
+          .setReconnectionDelayMax(
+            AppConfig.socketReconnectDelayMax.inMilliseconds,
+          )
+          .setRandomizationFactor(0.5)
           .setQuery({'roomId': roomId, 'userId': userId})
           .build(),
     );
