@@ -2,10 +2,11 @@ import 'package:agora_rtc_engine/agora_rtc_engine.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../../../core/config/app_config.dart';
 
-/// Manages Agora RTC Engine lifecycle with adaptive audio and stability tuning.
+/// Manages Agora RTC Engine lifecycle with battery-aware audio and stability tuning.
 class AgoraVoiceService {
   RtcEngine? _engine;
   bool _initialized = false;
+  bool _isMuted = true;
 
   Future<bool> ensureMicrophonePermission() async {
     final status = await Permission.microphone.request();
@@ -27,13 +28,16 @@ class AgoraVoiceService {
       ),
     );
 
-    // High-clarity, low-bandwidth voice profile suitable for all Android/iOS devices
+    // Voice-optimized speech profile & chatroom scenario for lower CPU/DSP and radio power
     await engine.setAudioProfile(
-      profile: AudioProfileType.audioProfileMusicStandard,
-      scenario: AudioScenarioType.audioScenarioGameStreaming,
+      profile: AudioProfileType.audioProfileSpeechStandard,
+      scenario: AudioScenarioType.audioScenarioChatroom,
     );
+    await engine.disableVideo();
     await engine.enableAudio();
-    await engine.setClientRole(role: ClientRoleType.clientRoleBroadcaster);
+    // Start as audience with local mic hardware disabled until the user unmutes
+    await engine.enableLocalAudio(false);
+    await engine.setClientRole(role: ClientRoleType.clientRoleAudience);
 
     engine.registerEventHandler(
       RtcEngineEventHandler(
@@ -41,13 +45,18 @@ class AgoraVoiceService {
             onUserJoined(remoteUid),
         onUserOffline: (connection, remoteUid, reason) =>
             onUserOffline(remoteUid),
-        onNetworkQuality: (connection, remoteUid, txQuality, rxQuality) =>
-            onNetworkQuality(txQuality.index, rxQuality.index),
+        onNetworkQuality: (connection, remoteUid, txQuality, rxQuality) {
+          // Only report local user's network quality (remoteUid == 0) to avoid redundant updates
+          if (remoteUid == 0) {
+            onNetworkQuality(txQuality.index, rxQuality.index);
+          }
+        },
       ),
     );
 
     _engine = engine;
     _initialized = true;
+    _isMuted = true;
   }
 
   Future<void> joinChannel({
@@ -62,18 +71,55 @@ class AgoraVoiceService {
       options: const ChannelMediaOptions(
         autoSubscribeAudio: true,
         publishMicrophoneTrack: false,
+        clientRoleType: ClientRoleType.clientRoleAudience,
       ),
     );
   }
 
   Future<void> setMuted(bool muted) async {
-    await _engine?.muteLocalAudioStream(muted);
+    if (_isMuted == muted) return;
+    _isMuted = muted;
+
+    final engine = _engine;
+    if (engine == null) return;
+
+    if (muted) {
+      await engine.muteLocalAudioStream(true);
+      await engine.enableLocalAudio(false);
+      await engine.updateChannelMediaOptions(
+        const ChannelMediaOptions(
+          publishMicrophoneTrack: false,
+          clientRoleType: ClientRoleType.clientRoleAudience,
+        ),
+      );
+      await engine.setClientRole(role: ClientRoleType.clientRoleAudience);
+    } else {
+      await engine.setClientRole(role: ClientRoleType.clientRoleBroadcaster);
+      await engine.enableLocalAudio(true);
+      await engine.muteLocalAudioStream(false);
+      await engine.updateChannelMediaOptions(
+        const ChannelMediaOptions(
+          publishMicrophoneTrack: true,
+          clientRoleType: ClientRoleType.clientRoleBroadcaster,
+        ),
+      );
+    }
   }
 
-  /// Immediately cuts local mic and stops remote audio when a room is frozen.
+  /// Immediately cuts local mic hardware and stops remote audio when a room is frozen.
   Future<void> enforceFreezeMute() async {
-    await _engine?.muteLocalAudioStream(true);
-    await _engine?.muteAllRemoteAudioStreams(true);
+    _isMuted = true;
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.muteLocalAudioStream(true);
+    await engine.enableLocalAudio(false);
+    await engine.muteAllRemoteAudioStreams(true);
+    await engine.setClientRole(role: ClientRoleType.clientRoleAudience);
+  }
+
+  /// Resumes remote audio playback after a room freeze expires.
+  Future<void> resumeAfterFreeze() async {
+    await _engine?.muteAllRemoteAudioStreams(false);
   }
 
   Future<void> leaveAndDispose() async {
@@ -81,5 +127,6 @@ class AgoraVoiceService {
     await _engine?.release();
     _engine = null;
     _initialized = false;
+    _isMuted = true;
   }
 }

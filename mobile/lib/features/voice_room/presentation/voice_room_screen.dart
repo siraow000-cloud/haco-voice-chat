@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../domain/room_state.dart';
@@ -17,11 +18,14 @@ class VoiceRoomScreen extends ConsumerStatefulWidget {
   ConsumerState<VoiceRoomScreen> createState() => _VoiceRoomScreenState();
 }
 
-class _VoiceRoomScreenState extends ConsumerState<VoiceRoomScreen> {
+class _VoiceRoomScreenState extends ConsumerState<VoiceRoomScreen>
+    with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     Future.microtask(() {
+      if (!mounted) return;
       ref.read(roomControllerProvider(widget.roomId).notifier).joinRoom(
             userId: widget.userId,
             agoraUid: widget.userId.hashCode.abs() % 100000,
@@ -29,11 +33,17 @@ class _VoiceRoomScreenState extends ConsumerState<VoiceRoomScreen> {
     });
   }
 
-  String _formatDuration(Duration d) {
-    final hours = d.inHours.toString().padLeft(2, '0');
-    final minutes = (d.inMinutes % 60).toString().padLeft(2, '0');
-    final seconds = (d.inSeconds % 60).toString().padLeft(2, '0');
-    return '$hours:$minutes:$seconds';
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      ref.read(roomControllerProvider(widget.roomId).notifier).syncFreezeState();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
   }
 
   @override
@@ -71,11 +81,11 @@ class _VoiceRoomScreenState extends ConsumerState<VoiceRoomScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Card(
+                const Card(
                   child: ListTile(
-                    leading: const Icon(Icons.security),
-                    title: const Text('ระบบ AI ตรวจจับคำพูดอัจฉริยะ'),
-                    subtitle: const Text(
+                    leading: Icon(Icons.security),
+                    title: Text('ระบบ AI ตรวจจับคำพูดอัจฉริยะ'),
+                    subtitle: Text(
                       'คุ้มครองห้องอัตโนมัติ: หากพบคำพูดอนาจาร 18+ ห้องจะถูกแช่แข็ง 5 ชั่วโมงทันที',
                     ),
                   ),
@@ -120,50 +130,138 @@ class _VoiceRoomScreenState extends ConsumerState<VoiceRoomScreen> {
               ],
             ),
           ),
-          if (room.isFrozen)
-            Container(
-              color: Colors.black.withValues(alpha: 0.85),
-              padding: const EdgeInsets.all(24),
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(
-                      Icons.ac_unit,
-                      color: Colors.lightBlueAccent,
-                      size: 72,
-                    ),
-                    const SizedBox(height: 16),
-                    const Text(
-                      'ห้องเสียงถูกแช่แข็งชั่วคราว (5 ชั่วโมง)',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 20,
-                        fontWeight: FontWeight.bold,
-                      ),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      room.freezeReason ??
-                          'ระบบ AI ตรวจพบคำพูดลามกอนาจาร 18+',
-                      style: const TextStyle(color: Colors.white70),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 20),
-                    Text(
-                      'ปลดล็อกในอีก ${_formatDuration(room.remainingFreezeTime)}',
-                      style: const TextStyle(
-                        color: Colors.amberAccent,
-                        fontSize: 26,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+          if (room.isFrozen && room.frozenUntil != null)
+            _FreezeOverlay(
+              frozenUntil: room.frozenUntil!,
+              freezeReason: room.freezeReason,
             ),
         ],
+      ),
+    );
+  }
+}
+
+/// Lifecycle-aware freeze overlay that only ticks its 1-second UI timer
+/// while the app is in the foreground, avoiding background CPU/GPU wakeups.
+class _FreezeOverlay extends StatefulWidget {
+  final DateTime frozenUntil;
+  final String? freezeReason;
+
+  const _FreezeOverlay({
+    required this.frozenUntil,
+    required this.freezeReason,
+  });
+
+  @override
+  State<_FreezeOverlay> createState() => _FreezeOverlayState();
+}
+
+class _FreezeOverlayState extends State<_FreezeOverlay>
+    with WidgetsBindingObserver {
+  Timer? _displayTimer;
+  late Duration _remaining;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _updateRemaining();
+    _startTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _FreezeOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.frozenUntil != widget.frozenUntil) {
+      _updateRemaining();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _updateRemaining();
+      _startTimer();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.inactive) {
+      _displayTimer?.cancel();
+      _displayTimer = null;
+    }
+  }
+
+  void _updateRemaining() {
+    final diff = widget.frozenUntil.difference(DateTime.now());
+    _remaining = diff.isNegative ? Duration.zero : diff;
+  }
+
+  void _startTimer() {
+    _displayTimer?.cancel();
+    if (_remaining <= Duration.zero) return;
+    _displayTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(_updateRemaining);
+      if (_remaining <= Duration.zero) {
+        _displayTimer?.cancel();
+      }
+    });
+  }
+
+  String _formatDuration(Duration d) {
+    final hours = d.inHours.toString().padLeft(2, '0');
+    final minutes = (d.inMinutes % 60).toString().padLeft(2, '0');
+    final seconds = (d.inSeconds % 60).toString().padLeft(2, '0');
+    return '$hours:$minutes:$seconds';
+  }
+
+  @override
+  void dispose() {
+    _displayTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: Colors.black.withValues(alpha: 0.85),
+      padding: const EdgeInsets.all(24),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.ac_unit,
+              color: Colors.lightBlueAccent,
+              size: 72,
+            ),
+            const SizedBox(height: 16),
+            const Text(
+              'ห้องเสียงถูกแช่แข็งชั่วคราว (5 ชั่วโมง)',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 20,
+                fontWeight: FontWeight.bold,
+              ),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              widget.freezeReason ?? 'ระบบ AI ตรวจพบคำพูดลามกอนาจาร 18+',
+              style: const TextStyle(color: Colors.white70),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 20),
+            Text(
+              'ปลดล็อกในอีก ${_formatDuration(_remaining)}',
+              style: const TextStyle(
+                color: Colors.amberAccent,
+                fontSize: 26,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

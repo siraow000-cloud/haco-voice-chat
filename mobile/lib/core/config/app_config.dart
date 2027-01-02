@@ -11,4 +11,6 @@ class AppConfig {
   );
   static const Duration freezeDuration = Duration(hours: 5);
   static const Duration socketReconnectDelay = Duration(seconds: 2);
+  static const Duration socketReconnectDelayMax = Duration(seconds: 30);
+  static const int socketReconnectAttempts = 15;
 }
